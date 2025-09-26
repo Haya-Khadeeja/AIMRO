@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>A-I-M-R-O v2.0 HTML</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Import Inter font */
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body { font-family: 'Inter', sans-serif; }
+        /* Utility for better focus styling */
+        .focus-ring-blue:focus { outline: none; box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.5); }
+        /* Custom styles to prevent layout shift during loading */
+        .min-h-content { min-height: 600px; }
+    </style>
+</head>
+<body class="min-h-screen p-4 sm:p-8 bg-gray-50">
+    <div id="app-root" class="max-w-6xl mx-auto">
+        <!-- Application UI will be rendered here by JavaScript -->
+        <div class="text-center py-20 text-gray-500 min-h-content">
+            <svg class="animate-spin h-8 w-8 text-blue-500 mx-auto mb-4" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+            <p>Initializing Advanced System...</p>
+        </div>
+    </div>
+
+    <!-- Firebase SDK Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, onSnapshot, doc, setDoc, query, orderBy, limit } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables for Firebase and App State
+        window.firebase = {
+            initializeApp, getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged,
+            getFirestore, collection, onSnapshot, doc, setDoc, query, orderBy, limit
+        };
+
+        // Initialize mandatory environment variables
+        window.appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        window.firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        window.initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+    </script>
+    
+    <script type="module">
+        // Import Firebase components exposed to the window
+        const { initializeApp, getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged,
+                getFirestore, collection, onSnapshot, doc, setDoc, query, orderBy, limit } = window.firebase;
+
+        // --- GLOBAL STATE ---
+        const appState = {
+            currentPage: 'ImageClassifier',
+            userId: null,
+            db: null,
+            auth: null,
+            isAuthReady: false,
+            logs: [],
+        };
+
+        const GUIDE_SCHEMA = {
+            type: "OBJECT",
+            properties: {
+                "itemClassification": { "type": "STRING" },
+                "recyclingInstructions": { "type": "ARRAY", "items": { "type": "STRING" } },
+                "isRecyclable": { "type": "BOOLEAN" }
+            },
+            propertyOrdering: ["itemClassification", "recyclingInstructions", "isRecyclable"]
+        };
+
+        // --- UTILITY FUNCTIONS ---
+
+        // 1. File to Base64 Converter
+        const fileToBase64 = (file) => {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(reader.result.split(',')[1]);
+                reader.onerror = (error) => reject(error);
+                reader.readAsDataURL(file);
+            });
+        };
+
+        // 2. Gemini API Caller (Handles both text and image input)
+        const callGeminiApi = async (prompt, mimeType, imageData, schema) => {
+            const apiKey = ""; 
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key=${apiKey}`;
+
+            const parts = [{ text: prompt }];
+            if (imageData && mimeType) {
+                parts.push({
+                    inlineData: { mimeType: mimeType, data: imageData }
+                });
+            }
+
+            const payload = {
+                contents: [{ role: "user", parts: parts }],
+                tools: [{ "google_search": {} }],
+                systemInstruction: { parts: [{ text: "You are a world-class waste management and recycling expert. Provide specific, actionable advice. Respond only with a JSON object strictly following the provided schema." }] },
+                generationConfig: {
+                    responseMimeType: "application/json",
+                    responseSchema: schema
+                }
+            };
+
+            try {
+                const response = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (!response.ok) {
+                    const errorBody = await response.text();
+                    throw new Error(`API call failed: ${response.statusText} - ${errorBody}`);
+                }
+
+                const result = await response.json();
+                const candidate = result.candidates?.[0];
+
+                if (candidate && candidate.content?.parts?.[0]?.text) {
+                    const jsonText = candidate.content.parts[0].text;
+                    const parsedJson = JSON.parse(jsonText);
+                    
+                    let sources = [];
+                    const groundingMetadata = candidate.groundingMetadata;
+                    if (groundingMetadata && groundingMetadata.groundingAttributions) {
+                        sources = groundingMetadata.groundingAttributions
+                            .map(attribution => ({
+                                uri: attribution.web?.uri,
+                                title: attribution.web?.title,
+                            }))
+                            .filter(source => source.uri && source.title);
+                    }
+
+                    return { ...parsedJson, sources };
+                } else {
+                    throw new Error("Invalid or empty response from Gemini API.");
+                }
+            } catch (e) {
+                console.error("Gemini API Error:", e);
+                throw new Error(`Processing Error: ${e.message}`);
+            }
+        };
+
+        // 3. Log Saving Function
+        const saveRecyclingLog = async (data, type) => {
+            if (!appState.db || !appState.userId) return;
+            try {
+                const logRef = collection(appState.db, 'artifacts', window.appId, 'users', appState.userId, 'recycling_logs');
+                const logEntry = {
+                    ...data,
+                    queryType: type,
+                    timestamp: Date.now(),
+                    date: new Date().toISOString(),
+                };
+                await setDoc(doc(logRef), logEntry);
+            } catch (e) {
+                console.error("Failed to save log to Firestore:", e);
+            }
+        };
+
+        // --- FIREBASE INITIALIZATION & DATA LISTENER ---
+
+        async function initializeFirebase() {
+            try {
+                const app = initializeApp(window.firebaseConfig);
+                appState.db = getFirestore(app);
+                appState.auth = getAuth(app);
+                
+                const unsubscribe = onAuthStateChanged(appState.auth, async (user) => {
+                    let currentUserId;
+                    if (user) {
+                        currentUserId = user.uid;
+                    } else {
+                        try {
+                            if (window.initialAuthToken) {
+                                const userCred = await signInWithCustomToken(appState.auth, window.initialAuthToken);
+                                currentUserId = userCred.user.uid;
+                            } else {
+                                const userCred = await signInAnonymously(appState.auth);
+                                currentUserId = userCred.user.uid;
+                            }
+                        } catch (error) {
+                            console.error("Auth failed, using random UUID:", error);
+                            currentUserId = crypto.randomUUID();
+                        }
+                    }
+                    appState.userId = currentUserId;
+                    appState.isAuthReady = true;
+                    console.log("User Authenticated. UID:", currentUserId);
+                    renderApp(); // Rerender once auth is ready
+                    setupLogListener(); // Start listening for logs
+                });
+                return () => unsubscribe();
+            } catch (error) {
+                console.error("Failed to initialize Firebase:", error);
+                appState.isAuthReady = true;
+                appState.userId = crypto.randomUUID();
+                renderApp();
+            }
+        }
+
+        function setupLogListener() {
+            if (!appState.db || !appState.userId) return;
+            
+            const logRef = collection(appState.db, 'artifacts', window.appId, 'users', appState.userId, 'recycling_logs');
+            const logQuery = query(logRef, orderBy('timestamp', 'desc'), limit(50));
+            
+            onSnapshot(logQuery, (snapshot) => {
+                const fetchedLogs = snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                }));
+                appState.logs = fetchedLogs;
+                // Only re-render if we are on a page that uses logs
+                if (appState.currentPage === 'ProfileLog' || appState.currentPage === 'ImpactDashboard') {
+                    renderApp();
+                }
+            }, (error) => {
+                console.error("Error fetching logs:", error);
+            });
+        }
+
+        // --- UI RENDERING FUNCTIONS ---
+
+        const ResultCard = (result, source, queryType, title, color, emoji) => {
+            const isRecyclable = result.isRecyclable;
+            const instructionsHtml = result.recyclingInstructions.map((instruction, index) => `
+                <li class="flex items-start text-gray-700">
+                    <svg class="w-5 h-5 text-${color}-500 mr-2 flex-shrink-0 mt-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>
+                    <p class="flex-1">${instruction}</p>
+                </li>
+            `).join('');
+
+            const sourceHtml = source && source.length > 0 ? `
+                <div class="mt-2 text-xs text-gray-500">
+                    <h4 class="font-semibold mb-1">Sources:</h4>
+                    <ul class="space-y-1">
+                        ${source.map(s => `<li class="truncate"><a href="${s.uri}" target="_blank" rel="noopener noreferrer" class="text-blue-500 hover:underline">${s.title || s.uri}</a></li>`).join('')}
+                    </ul>
+                </div>
+            ` : '';
+
+            return `
+                <div class="bg-white p-6 rounded-xl shadow-lg border-t-4 border-${color}-500 mb-6 transition-all duration-300">
+                    <div class="flex items-center mb-4 border-b pb-2">
+                        <span class="text-3xl mr-3">${emoji}</span>
+                        <h3 class="text-2xl font-bold text-gray-800">${title}</h3>
+                        <span class="ml-auto px-3 py-1 text-sm font-semibold rounded-full bg-${isRecyclable ? 'green' : 'red'}-100 text-${isRecyclable ? 'green' : 'red'}-600">
+                            ${isRecyclable ? 'RECYCLABLE' : 'LANDFILL/SPECIAL DISPOSAL'}
+                        </span>
+                    </div>
+                    <p class="text-lg text-gray-700 mb-4">
+                        <span class="font-semibold">Classification:</span> ${result.itemClassification || 'N/A'}
+                    </p>
+                    <p class="text-sm font-medium text-gray-500 mb-2">Detailed Instructions:</p>
+                    <ul class="space-y-2 list-none p-0 ml-4">${instructionsHtml}</ul>
+                    <p class="mt-4 pt-4 border-t border-gray-100 text-xs text-gray-500">Query Type: ${queryType}</p>
+                    ${sourceHtml}
+                </div>
+            `;
+        };
+
+        // 1. AI Image Classifier Page
+        function renderImageClassifierPage(container) {
+            let file = null;
+            let loading = false;
+            let error = null;
+            let result = null;
+
+            const updateUI = () => {
+                const previewSrc = file ? URL.createObjectURL(file) : 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="100%25" height="100%25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="text-gray-400"%3E%3Crect x="3" y="3" width="18" height="18" rx="2" ry="2"%3E%3C/rect%3E%3Ccircle cx="8.5" cy="8.5" r="1.5"%3E%3C/circle%3E%3Cpolyline points="21 15 16 10 5 21"%3E%3C/polyline%3E%3C/svg%3E';
+                const previewClass = file ? 'object-cover' : 'object-contain p-4';
+                const buttonDisabled = loading || !file || !document.getElementById('image-query').value.trim();
+
+                container.innerHTML = `
+                    <div>
+                        <h2 class="text-2xl font-bold text-gray-800 mb-4 border-b pb-2">AI Image Classifier</h2>
+                        <p class="text-gray-500 mb-6">Upload an item's photo and ask a question. The AI will provide instructions.</p>
+
+                        <div class="space-y-6">
+                            <!-- Image Upload and Preview -->
+                            <div class="flex flex-col md:flex-row gap-6">
+                                <div class="flex-1">
+                                    <label class="block text-sm font-medium text-gray-700 mb-2">Upload Item Photo</label>
+                                    <input
+                                        type="file"
+                                        id="image-file-input"
+                                        accept="image/*"
+                                        class="w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100"
+                                        ${loading ? 'disabled' : ''}
+                                    />
+                                </div>
+                                <div class="w-full md:w-1/3 h-32 bg-gray-100 border-2 border-dashed border-gray-300 rounded-lg flex items-center justify-center overflow-hidden">
+                                    <img id="image-preview" src="${previewSrc}" alt="Image Preview" class="h-full w-full ${previewClass}" />
+                                </div>
+                            </div>
+                            
+                            <!-- Prompt and Button -->
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Question for the AI</label>
+                                <input
+                                    type="text"
+                                    id="image-query"
+                                    placeholder="e.g., Is this plastic lid recyclable? It looks dirty."
+                                    class="w-full p-3 border border-gray-300 rounded-lg shadow-sm focus-ring-blue"
+                                    ${loading ? 'disabled' : ''}
+                                />
+                            </div>
+
+                            <button
+                                id="analyze-image-btn"
+                                ${buttonDisabled ? 'disabled' : ''}
+                                class="w-full bg-indigo-600 text-white p-3 rounded-lg font-semibold hover:bg-indigo-700 transition duration-150 shadow-md ${buttonDisabled ? 'bg-indigo-400 cursor-not-allowed' : ''}"
+                            >
+                                ${loading ? `
+                                    <div class="flex items-center justify-center">
+                                        <svg class="animate-spin -ml-1 mr-3 h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                                        Analyzing Image...
+                                    </div>
+                                ` : 'Analyze Item with Vision AI'}
+                            </button>
+                        </div>
+
+                        ${error ? `<div class="mt-6 p-4 text-sm text-red-800 rounded-lg bg-red-50" role="alert"><span class="font-medium">Error:</span> ${error}</div>` : ''}
+
+                        ${result ? `<div class="mt-8">${ResultCard(result, result.sources, 'Image Analysis', 'AI Image Analysis Result', 'indigo', '📸')}</div>` : ''}
+                    </div>
+                `;
+
+                // --- Event Listeners ---
+                const fileInput = document.getElementById('image-file-input');
+                if (fileInput) {
+                    fileInput.onchange = (e) => {
+                        const selectedFile = e.target.files[0];
+                        if (selectedFile) {
+                            file = selectedFile;
+                        } else {
+                            file = null;
+                        }
+                        updateUI();
+                    };
+                }
+
+                const analyzeBtn = document.getElementById('analyze-image-btn');
+                if (analyzeBtn && !loading && file) {
+                    analyzeBtn.onclick = async () => {
+                        const query = document.getElementById('image-query').value;
+                        if (!query.trim()) { error = "Please provide a prompt for the image."; updateUI(); return; }
+                        
+                        loading = true; error = null; result = null; updateUI();
+
+                        try {
+                            const base64Data = await fileToBase64(file);
+                            const mimeType = file.type;
+
+                            const prompt = `Analyze the image provided and the item described in the text. User query: "${query}". Determine if this item can be recycled in a standard curbside program and provide instructions.`;
+
+                            const guidance = await callGeminiApi(prompt, mimeType, base64Data, GUIDE_SCHEMA);
+                            
+                            result = guidance;
+                            await saveRecyclingLog({ ...guidance, query: query, fileMimeType: mimeType }, 'Image');
+
+                        } catch (e) {
+                            error = e.message || "An unexpected error occurred during image classification.";
+                        } finally {
+                            loading = false;
+                            updateUI();
+                        }
+                    };
+                }
+                
+                const queryInput = document.getElementById('image-query');
+                if(queryInput) {
+                    queryInput.onkeydown = (e) => {
+                        if (e.key === 'Enter' && !loading && file) {
+                            analyzeBtn.click();
+                        }
+                    };
+                }
+            };
+            
+            updateUI(); // Initial render
+        }
+
+        // 2. AI Text Guide Page
+        function renderTextGuidePage(container) {
+            let loading = false;
+            let error = null;
+            let result = null;
+            let query = '';
+
+            const updateUI = () => {
+                const buttonDisabled = loading || !query.trim();
+
+                container.innerHTML = `
+                    <div>
+                        <h2 class="text-2xl font-bold text-gray-800 mb-4 border-b pb-2">AI Text Guide</h2>
+                        <p class="text-gray-500 mb-6">Get instant, reliable recycling instructions for any item using text only.</p>
+
+                        <div class="flex flex-col sm:flex-row gap-4 mb-6">
+                            <input
+                                type="text"
+                                id="text-query"
+                                value="${query}"
+                                placeholder="Enter item (e.g., greasy pizza box, aluminum foil)"
+                                class="flex-grow p-3 border border-gray-300 rounded-lg shadow-sm focus-ring-blue"
+                                ${loading ? 'disabled' : ''}
+                            />
+                            <button
+                                id="get-guidance-btn"
+                                ${buttonDisabled ? 'disabled' : ''}
+                                class="bg-blue-600 text-white p-3 rounded-lg font-semibold hover:bg-blue-700 transition duration-150 shadow-md ${buttonDisabled ? 'bg-blue-400 cursor-not-allowed' : ''}"
+                            >
+                                ${loading ? 'Analyzing...' : 'Get Guidance'}
+                            </button>
+                        </div>
+
+                        ${error ? `<div class="p-4 mb-4 text-sm text-red-800 rounded-lg bg-red-50" role="alert"><span class="font-medium">Error:</span> ${error}</div>` : ''}
+
+                        ${result ? ResultCard(result, result.sources, 'Text Search', 'AI Text Guide Result', 'blue', '💬') : ''}
+                    </div>
+                `;
+
+                // --- Event Listeners ---
+                const queryInput = document.getElementById('text-query');
+                if (queryInput) {
+                    queryInput.oninput = (e) => {
+                        query = e.target.value;
+                        updateUI();
+                    };
+                    queryInput.onkeydown = (e) => {
+                        if (e.key === 'Enter' && !buttonDisabled) {
+                            document.getElementById('get-guidance-btn').click();
+                        }
+                    };
+                }
+
+                const guidanceBtn = document.getElementById('get-guidance-btn');
+                if (guidanceBtn && !buttonDisabled) {
+                    guidanceBtn.onclick = async () => {
+                        loading = true; error = null; result = null; updateUI();
+
+                        try {
+                            const prompt = `What is the correct recycling classification, material type, and step-by-step instructions for disposing of a '${query}'?`;
+                            const guidance = await callGeminiApi(prompt, null, null, GUIDE_SCHEMA);
+                            
+                            result = guidance;
+                            await saveRecyclingLog({ ...guidance, query: query }, 'Text');
+
+                        } catch (e) {
+                            error = e.message || "An unexpected error occurred while fetching guidance.";
+                        } finally {
+                            loading = false;
+                            updateUI();
+                        }
+                    };
+                }
+            };
+
+            updateUI();
+        }
+
+        // 3. Profile and Activity Log Page
+        function renderProfileLogPage(container) {
+            const userId = appState.userId || 'Loading...';
+            const logs = appState.logs;
+            const loading = !appState.isAuthReady && !appState.db; // Simple loading state
+
+            const logListHtml = logs.length > 0 ? logs.map((log) => `
+                <li key="${log.id}" class="p-4 bg-white border border-gray-100 rounded-lg shadow-sm flex justify-between items-center transition-shadow hover:shadow-md">
+                    <div class="flex-1 min-w-0">
+                        <p class="font-semibold text-gray-800 truncate">${log.queryType === 'Image' ? `Image Scan: ${log.query}` : `Text Search: ${log.query}`}</p>
+                        <p class="text-sm font-medium ${log.isRecyclable ? 'text-green-600' : 'text-red-600'}">
+                            Status: ${log.isRecyclable ? 'Recycled (Good)' : 'Special Waste'}
+                        </p>
+                    </div>
+                    <div class="text-right ml-4 flex-shrink-0">
+                        <span class="text-sm text-gray-500 block">${new Date(log.timestamp).toLocaleDateString()}</span>
+                        <span class="text-xs text-gray-400 block">${log.itemClassification}</span>
+                    </div>
+                </li>
+            `).join('') : '';
+
+            container.innerHTML = `
+                <div>
+                    <h2 class="text-2xl font-bold text-gray-800 mb-4 border-b pb-2">User Profile & Activity Log</h2>
+                    <div class="p-4 bg-gray-100 rounded-lg mb-6 border border-gray-200">
+                        <p class="text-sm font-medium text-gray-500">Your User ID (for collaboration)</p>
+                        <p class="font-mono text-gray-800 break-all">${userId}</p>
+                    </div>
+
+                    <h3 class="text-xl font-semibold text-gray-800 mb-4">Recent Classification History (${logs.length} entries)</h3>
+                    
+                    ${loading ? `
+                        <div class="text-center py-8 text-gray-500">
+                            <svg class="animate-spin h-6 w-6 text-gray-400 mx-auto mb-2" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                            Loading history...
+                        </div>
+                    ` : (logs.length === 0 ? `
+                        <div class="text-center py-8 text-gray-500 border border-dashed rounded-lg">
+                            No activity yet. Use the <strong>AI Guide</strong> or <strong>Image Classifier</strong> to start logging!
+                        </div>
+                    ` : `<ul class="space-y-3">${logListHtml}</ul>`)}
+                </div>
+            `;
+        }
+
+        // 4. Impact Dashboard Page
+        function renderImpactDashboardPage(container) {
+            const logs = appState.logs;
+            
+            // Calculate metrics based on the log data
+            const totalSearches = logs.length;
+            const recyclableCount = logs.filter(log => log.isRecyclable).length;
+            const specialWasteCount = logs.filter(log => !log.isRecyclable).length;
+            const imageSearches = logs.filter(log => log.queryType === 'Image').length;
+            
+            const impactScore = (recyclableCount * 10) + (specialWasteCount * 5);
+
+            const metrics = [
+                { label: "Total Searches", value: totalSearches, icon: "🔍", color: "blue" },
+                { label: "Recyclable Items Found", value: recyclableCount, icon: "♻️", color: "green" },
+                { label: "Special Waste Identified", value: specialWasteCount, icon: "⚠️", color: "red" },
+                { label: "Image Scans Performed", value: imageSearches, icon: "📸", color: "indigo" },
+            ];
+
+            const metricsHtml = metrics.map((item) => `
+                <div class="bg-white p-5 rounded-xl shadow-lg border border-${item.color}-200 flex flex-col items-center text-center transition-transform hover:scale-[1.03]">
+                    <div class="text-3xl mb-2">${item.icon}</div>
+                    <p class="text-3xl font-extrabold text-${item.color}-700">${item.value}</p>
+                    <p class="text-xs font-medium text-gray-500 mt-1">${item.label}</p>
+                </div>
+            `).join('');
+
+
+            container.innerHTML = `
+                <div>
+                    <h2 class="text-2xl font-bold text-gray-800 mb-4 border-b pb-2">Your Impact Dashboard</h2>
+                    <p class="text-gray-500 mb-6">View your environmental contribution and activity metrics in real-time.</p>
+
+                    <!-- Impact Score Card -->
+                    <div class="bg-yellow-500 p-6 rounded-xl shadow-xl text-white text-center mb-8">
+                        <p class="text-lg font-semibold uppercase">Total A-I-M-R-O Impact Score</p>
+                        <p class="text-6xl font-extrabold my-2">${impactScore}</p>
+                        <p class="text-sm">Points earned by accurately classifying your waste.</p>
+                    </div>
+
+                    <!-- Metrics Grid -->
+                    <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">${metricsHtml}</div>
+
+                    <div class="mt-8 p-6 bg-gray-100 rounded-xl border border-gray-200">
+                        <h3 class="text-xl font-semibold text-gray-800 mb-2">Next Goal</h3>
+                        <p class="text-gray-600">You are only <strong>${Math.max(0, 50 - recyclableCount)}</strong> recyclable items away from achieving the <em>Master Sorter</em> badge. Keep logging your items!</p>
+                    </div>
+                </div>
+            `;
+        }
+        
+        // --- MAIN RENDER LOGIC ---
+
+        function renderNavigation() {
+            const navItems = [
+                { name: 'AI Image Classifier', key: 'ImageClassifier', icon: '📸' },
+                { name: 'AI Text Guide', key: 'TextGuide', icon: '💬' },
+                { name: 'Impact Dashboard', key: 'ImpactDashboard', icon: '🏆' },
+                { name: 'Profile & Log', key: 'ProfileLog', icon: '👤' },
+            ];
+
+            const navHtml = navItems.map((item) => {
+                const isActive = appState.currentPage === item.key;
+                return `
+                    <button
+                        data-page="${item.key}"
+                        class="flex-1 min-w-[120px] text-center py-3 px-3 rounded-xl font-semibold transition duration-150 ease-in-out 
+                        ${isActive
+                            ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-300/50'
+                            : 'text-gray-600 hover:bg-gray-100'
+                        }"
+                    >
+                        <span class="mr-2 text-lg">${item.icon}</span>${item.name}
+                    </button>
+                `;
+            }).join('');
+
+            return `
+                <nav class="mb-8 bg-white p-2 rounded-xl shadow-md flex justify-around space-x-2 overflow-x-auto">
+                    ${navHtml}
+                </nav>
+            `;
+        }
+
+        function renderFooter() {
+             return `
+                <footer class="mt-6 text-center text-xs text-gray-400">
+                    <p>Application Powered by Gemini API and Secured by Firebase Firestore (App ID: <span class="font-mono">${window.appId}</span>)</p>
+                </footer>
+            `;
+        }
+
+        function renderApp() {
+            const root = document.getElementById('app-root');
+            if (!root) return;
+
+            if (!appState.isAuthReady) {
+                // Show loading screen
+                root.innerHTML = `
+                    <div class="text-center py-20 text-gray-500 min-h-content">
+                        <svg class="animate-spin h-8 w-8 text-blue-500 mx-auto mb-4" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                        <p>Initializing Advanced System...</p>
+                    </div>
+                `;
+                return;
+            }
+
+            // Main application structure
+            root.innerHTML = `
+                <header class="mb-8">
+                    <h1 class="text-3xl font-extrabold text-gray-900 mb-1">A-I-M-R-O v2.0</h1>
+                    <p class="text-gray-500">Intelligent Recycling & Personalized Impact Tracking.</p>
+                </header>
+                ${renderNavigation()}
+                <div id="content-area" class="bg-white p-6 sm:p-8 rounded-xl shadow-xl min-h-content">
+                    <!-- Page content will be injected here -->
+                </div>
+                ${renderFooter()}
+            `;
+
+            // Attach navigation handlers
+            document.querySelectorAll('[data-page]').forEach(button => {
+                button.onclick = (e) => {
+                    appState.currentPage = e.currentTarget.dataset.page;
+                    renderApp(); // Rerender to show new page and update nav
+                };
+            });
+
+            // Render current page content
+            const contentArea = document.getElementById('content-area');
+            if (contentArea) {
+                switch (appState.currentPage) {
+                    case 'ImageClassifier': renderImageClassifierPage(contentArea); break;
+                    case 'TextGuide': renderTextGuidePage(contentArea); break;
+                    case 'ProfileLog': renderProfileLogPage(contentArea); break;
+                    case 'ImpactDashboard': renderImpactDashboardPage(contentArea); break;
+                }
+            }
+        }
+
+        // --- START APPLICATION ---
+        document.addEventListener('DOMContentLoaded', async () => {
+            await initializeFirebase();
+            // Note: renderApp() is called inside initializeFirebase once auth is ready
+        });
+
+    </script>
+</body>
+</html>
